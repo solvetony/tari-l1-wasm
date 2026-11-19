@@ -29,6 +29,7 @@ pub mod address;
 pub mod amount;
 pub mod burn;
 pub mod commitment;
+pub mod ggbp1;
 pub mod hashing;
 pub mod keys;
 pub mod schnorr;
