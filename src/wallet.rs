@@ -243,7 +243,7 @@ impl WasmWallet {
             .key_manager
             .try_output_key_recovery(commitment, encrypted_data, sender_offset_pub)
             .map_err(|e| js_err("recovery failed", e))?;
-        let Some((key_id, value, memo)) = recovered else {
+        let Some((key_id, value, memo, _provenance)) = recovered else {
             return Ok(None);
         };
         match self.key_manager.verify_mask(commitment, &key_id, value.as_u64()) {
@@ -747,21 +747,8 @@ pub fn build_stealth_payment(
             .with_lock_height(lock_height)
             .with_fee_per_gram(MicroMinotari::from(fee_per_gram_micro))
             .with_prevent_fee_gt_amount(true);
-        for (idx, input) in inputs.iter().cloned().enumerate() {
-            match compact_output_hashes.get(idx).copied().flatten() {
-                Some(chain_hash) => {
-                    COMPACT_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    builder
-                        .with_compact_input(input, chain_hash)
-                        .map_err(|e| js_err("adding compact input failed", e))?;
-                }
-                None => {
-                    FULL_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    builder
-                        .with_input(input)
-                        .map_err(|e| js_err("adding input failed", e))?;
-                }
-            }
+        for input in inputs.iter().cloned() {
+            builder.with_input(input).map_err(|e| js_err("adding input failed", e))?;
         }
         for (address, amount) in recipients.iter() {
             // A payment id carried by the recipient's address is what an exchange credits a deposit
@@ -811,7 +798,7 @@ pub fn build_stealth_payment(
     // goes in it, the weight is unchanged, and the second pass settles on exactly the fee the
     // recipient will see recorded. Only worth paying for when there is a fee to disclose: a
     // payment that reveals nothing skips the second pass and its range-proof work entirely.
-    let finalized = if sender_address.is_some() {
+    let mut finalized = if sender_address.is_some() {
         let first = build_pass(MicroMinotari::zero())?;
         let settled = build_pass(first.fee)?;
         // Size-stability is what makes one extra pass sufficient. If it ever failed to hold, the
@@ -828,6 +815,30 @@ pub fn build_stealth_payment(
         build_pass(MicroMinotari::zero())?
     };
 
+    let mut compact = std::collections::HashMap::new();
+    for (input, hash) in inputs.iter().zip(&compact_output_hashes) {
+        if let Some(hash) = hash {
+            if compact.insert(input.commitment().to_hex(), *hash).is_some() {
+                return Err(JsValue::from_str("duplicate compact input commitment"));
+            }
+        }
+    }
+    let count = compact.len();
+    if count > 0 {
+        let (signed, _) = finalized.transaction.body.inputs_mut_with_outputs();
+        for input in signed.iter_mut() {
+            let key = input.commitment().map_err(|e| js_err("missing input commitment", e))?.to_hex();
+            if let Some(hash) = compact.remove(&key) {
+                input.spent_output = tari_transaction_components::transaction_components::SpentOutput::OutputHash(hash);
+            }
+        }
+        signed.sort();
+        if !compact.is_empty() || signed.windows(2).any(|pair| pair[0].output_hash() == pair[1].output_hash()) {
+            return Err(JsValue::from_str("ambiguous compact input references"));
+        }
+    }
+    COMPACT_CALLS.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+    FULL_CALLS.fetch_add(inputs.len() - count, std::sync::atomic::Ordering::Relaxed);
     let change_value_micro = finalized.change.as_ref().map(|o| o.value().as_u64());
     let change_commitment_hex = finalized.change.as_ref().map(|o| o.commitment().to_hex());
     Ok((

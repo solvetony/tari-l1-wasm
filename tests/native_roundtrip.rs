@@ -302,6 +302,42 @@ fn proto_bytes_decode_to_expected_fields() {
 }
 
 #[test]
+fn compact_inputs_validate_after_lookup_by_chain_hash() {
+    use tari_transaction_components::transaction_components::SpentOutput;
+    use tari_l1_wasm::wallet::{build_stealth_payment, create_self_utxo_impl};
+    let km = KeyManager::new_random().unwrap();
+    let address = TariAddress::new_dual_address(
+        km.get_view_key().pub_key.clone(), km.get_spend_key().pub_key.clone(),
+        Network::Esmeralda, TariAddressFeatures::create_one_sided_only(), None,
+    ).unwrap();
+    let mut utxos = std::collections::HashMap::new();
+    let mut records = Vec::new();
+    for value in [2_000_000, 3_000_000] {
+        let mut input = create_self_utxo_impl(&km, value).unwrap();
+        let output = input.to_transaction_output().unwrap();
+        let hash = output.hash();
+        utxos.insert(hash, output);
+        input.set_range_proof(None);
+        assert_ne!(input.output_hash(), hash);
+        records.push((input, Some(hash)));
+    }
+    records.sort_by_key(|(input, _)| std::cmp::Reverse(input.output_hash()));
+    let (inputs, hashes) = records.into_iter().unzip();
+    let (tx, ..) = build_stealth_payment(&km, Network::Esmeralda, inputs, hashes,
+        vec![(address, 4_000_000)], 2, 0, 0, false).unwrap();
+    let mut received: Transaction = serde_json::from_slice(&serde_json::to_vec(&tx).unwrap()).unwrap();
+    let (inputs, _) = received.body.inputs_mut_with_outputs();
+    assert_eq!(inputs.len(), 2);
+    assert!(inputs[0].output_hash() < inputs[1].output_hash());
+    for input in inputs {
+        assert!(input.is_compact());
+        input.spent_output = SpentOutput::create_from_output(utxos.remove(&input.output_hash()).unwrap());
+    }
+    TransactionInternalConsistencyValidator::new(false, create_consensus_manager(), CryptoFactories::default())
+        .validate(&received, None, None, u64::MAX).unwrap();
+}
+
+#[test]
 fn built_tx_passes_internal_consistency_validation() {
     let (tx, fee) = build_two_wallet_tx();
     let rules = create_consensus_manager();

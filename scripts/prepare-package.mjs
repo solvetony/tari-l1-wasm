@@ -3,10 +3,12 @@
  * Post-build fixup for the wasm-pack output in pkg/.
  *
  * - renames the package to <scope>/tari-l1-wasm
+ * - optionally overrides the version (npm releases track 6.x independently of
+ *   the monorepo workspace version)
  * - ensures LICENSE/README/files are declared
  * - sanity-checks the .wasm artifact exists
  *
- * Usage: node scripts/prepare-package.mjs --scope @your-scope [--out-dir pkg]
+ * Usage: node scripts/prepare-package.mjs --scope @your-scope [--out-dir pkg] [--version x.y.z]
  */
 import { readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -22,13 +24,18 @@ function parseArgs() {
   };
   const scope = get("--scope");
   if (!scope || !/^@[a-z0-9-_.]+$/.test(scope)) {
-    console.error("Usage: prepare-package.mjs --scope @your-npm-scope [--out-dir pkg]");
+    console.error("Usage: prepare-package.mjs --scope @your-npm-scope [--out-dir pkg] [--version x.y.z]");
     process.exit(1);
   }
-  return { scope, outDir: get("--out-dir") ?? "pkg" };
+  const version = get("--version");
+  if (version && !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
+    console.error(`Invalid --version ${version}`);
+    process.exit(1);
+  }
+  return { scope, outDir: get("--out-dir") ?? "pkg", version };
 }
 
-const { scope, outDir } = parseArgs();
+const { scope, outDir, version } = parseArgs();
 const pkgPath = join(crateDir, outDir, "package.json");
 if (!existsSync(pkgPath)) {
   console.error(`No ${pkgPath} found. Run wasm-pack build first.`);
@@ -37,6 +44,7 @@ if (!existsSync(pkgPath)) {
 
 const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
 pkg.name = `${scope}/tari-l1-wasm`;
+if (version) pkg.version = version;
 pkg.description =
   pkg.description ?? "WebAssembly bindings for Tari L1 core primitives";
 pkg.files = Array.from(
