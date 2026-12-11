@@ -11,6 +11,7 @@ import init, {
   commitValue,
   openValue,
   blake2b256Hex,
+  verifyVaultRecipientConfirmation,
 } from "./pkg-web/tari_l1_wasm.js";
 
 await init(readFileSync(new URL("./pkg-web/tari_l1_wasm_bg.wasm", import.meta.url)));
@@ -122,6 +123,29 @@ check("change = input - sent - fee", signed.changeValueMicro === 5_000_000n - 1_
 // Submission payloads
 const txJson = signed.toJson();
 check("json has offset field", txJson.includes("offset"));
+const { outputs } = JSON.parse(txJson).body;
+const session = "12".repeat(32);
+let recipientReceipt;
+for (const output of outputs) {
+  try {
+    recipientReceipt = JSON.parse(bob.confirmVaultRecipient(session, bobAddress, JSON.stringify(output), 1_000_000n));
+    break;
+  } catch {}
+}
+check("recipient recovers the exact vault proposal output", Boolean(recipientReceipt));
+if (recipientReceipt) {
+  const { reviewedOutputHashHex, nonceHex, signatureHex } = recipientReceipt;
+  const verify = (address, attempt, hash, amount) => verifyVaultRecipientConfirmation(
+    "esmeralda", address, attempt, hash, amount, nonceHex, signatureHex,
+  );
+  check("verify vault recipient recovery", verify(bobAddress, session, reviewedOutputHashHex, 1_000_000n));
+  check("reject vault receipt for different amount", !verify(bobAddress, session, reviewedOutputHashHex, 1_000_001n));
+  check("reject vault receipt for different session", !verify(bobAddress, "13".repeat(32), reviewedOutputHashHex, 1_000_000n));
+  check("reject vault receipt for different output", !verify(bobAddress, session, "13".repeat(32), 1_000_000n));
+  const mismatchedView = WasmTariAddress.newDual(alice.publicViewKeyHex, bob.publicSpendKeyHex, "esmeralda", 1);
+  check("reject vault receipt for different view key", !verify(mismatchedView.toBase58(), session, reviewedOutputHashHex, 1_000_000n));
+  mismatchedView.free();
+}
 const submitBytes = Buffer.from(signed.toSubmitRequestBytes());
 check("submit request starts with field-1 tag (0x0a)", submitBytes[0] === 0x0a);
 check("submit request payload > 1KB (range proofs included)", submitBytes.length > 1024);

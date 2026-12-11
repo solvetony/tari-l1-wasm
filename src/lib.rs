@@ -33,6 +33,7 @@ pub mod ggbp1;
 pub mod hashing;
 pub mod keys;
 pub mod schnorr;
+pub mod vault;
 pub mod wallet;
 pub mod wire;
 

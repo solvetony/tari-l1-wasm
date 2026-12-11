@@ -32,7 +32,7 @@ use tari_common_types::tari_address::{TariAddress, TariAddressFeatures};
 use tari_l1_wasm::wire;
 use tari_transaction_components::{
     crypto_factories::CryptoFactories,
-    key_manager::{KeyManager, TransactionKeyManagerInterface},
+    key_manager::{KeyManager, SecretTransactionKeyManagerInterface, TransactionKeyManagerInterface},
     test_helpers::create_consensus_manager,
     transaction_components::Transaction,
     validation::transaction::TransactionInternalConsistencyValidator,
@@ -194,6 +194,187 @@ pub struct MirrorSubmitTransactionRequest {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[test]
+fn vault_receipt_is_bound_to_recipient_session_and_output() {
+    use tari_common_types::types::{FixedHash, WalletMessageSchnorrSignature};
+    use tari_l1_wasm::vault::VaultPolicy;
+    use tari_l1_wasm::wallet::{
+        WasmWallet, review_vault_sweep, vault_recipient_output_hash,
+        verify_vault_recipient_confirmation,
+    };
+    use tari_script::{ExecutionStack, StackItem};
+    use tari_transaction_components::TransactionBuilder;
+    use tari_utilities::hex::Hex;
+
+    let alice = KeyManager::new_random().unwrap();
+    let bob = WasmWallet::new("esmeralda").unwrap();
+    let address = bob.get_address().unwrap().to_base58();
+    let input = tari_l1_wasm::wallet::create_self_utxo_impl(&alice, 5_000_000).unwrap();
+    let network = Network::Esmeralda;
+    let rules = create_consensus_manager();
+    let recipient = TariAddress::from_base58(&address).unwrap();
+    let mut members = [
+        KeyManager::new_random().unwrap(),
+        KeyManager::new_random().unwrap(),
+        KeyManager::new_random().unwrap(),
+    ];
+    members.sort_by_key(|member| member.get_spend_key().pub_key.to_hex());
+    let keys = std::array::from_fn(|i| members[i].get_spend_key().pub_key);
+    let id = VaultPolicy::enrollment_id(network, &keys);
+    let proofs: [WalletMessageSchnorrSignature; 3] = std::array::from_fn(|i| {
+        members[i]
+            .sign_message_with_spend_key(id.as_bytes(), None)
+            .unwrap()
+    });
+    assert!(VaultPolicy::enroll(Network::LocalNet, keys.clone(), &proofs).is_none());
+    let mut duplicates = keys.clone();
+    duplicates[1] = duplicates[0].clone();
+    assert!(VaultPolicy::enroll(network, duplicates, &proofs).is_none());
+    let policy = VaultPolicy::enroll(network, keys, &proofs).unwrap();
+    let input_mask = alice
+        .get_private_key(input.commitment_mask_key_id())
+        .unwrap();
+    let mut resolved = input.to_transaction_output().unwrap();
+    assert!(!policy.matches_output(&resolved));
+    resolved.script = policy.script().unwrap();
+
+    let gates: [_; 3] = std::array::from_fn(|i| {
+        let spend = members[i].get_spend_key();
+        let sig = members[i]
+            .sign_script_message(&spend.key_id, id.as_bytes())
+            .unwrap();
+        StackItem::Signature(sig)
+    });
+    let stack = |indices: &[usize]| {
+        let mut stack = ExecutionStack::default();
+        for &i in indices {
+            stack.push(gates[i].clone()).unwrap();
+        }
+        stack
+    };
+    for pair in [[0, 1], [0, 2], [1, 2]] {
+        assert_eq!(
+            resolved.script.execute(&stack(&pair)).unwrap(),
+            StackItem::PublicKey(policy.quorum(pair).unwrap())
+        );
+    }
+    assert!(resolved.script.execute(&stack(&[0])).is_err());
+    assert!(resolved.script.execute(&stack(&[1, 0])).is_err());
+
+    let fee = 1000;
+    let build = || {
+        let mut builder =
+            TransactionBuilder::new(rules.consensus_constants(0).clone(), alice.clone(), network)
+                .unwrap();
+        builder
+            .with_fee(fee.into())
+            .with_input(input.clone())
+            .unwrap();
+        builder
+            .add_stealth_recipient(
+                recipient.clone(),
+                4_999_000u64.into(),
+                Default::default(),
+                Default::default(),
+            )
+            .unwrap();
+        builder.reserve_sender_offset_keys(&[]).unwrap();
+        let mut tx = builder.build().unwrap().transaction;
+        tx.body.inputs_mut_with_outputs().0[0].add_output_data(resolved.clone());
+        tx
+    };
+    let tx = build();
+    let output = tx
+        .body
+        .outputs()
+        .iter()
+        .find(|o| {
+            bob.is_output_mine(
+                &o.commitment.to_hex(),
+                &o.encrypted_data.to_hex(),
+                &o.sender_offset_public_key.to_hex(),
+            )
+            .unwrap()
+        })
+        .unwrap();
+    let derive = |candidate, fee, quorum, amount| {
+        review_vault_sweep(
+            &policy,
+            quorum,
+            &FixedHash::new([2; 32]),
+            &resolved,
+            &input_mask,
+            &recipient,
+            amount,
+            fee,
+            candidate,
+        )
+    };
+    let review = derive(&tx, fee, [0, 1], 4_999_000).unwrap();
+    let session = review.session_id().to_hex();
+    assert_ne!(
+        derive(&tx, fee, [0, 2], 4_999_000).unwrap().session_id(),
+        review.session_id()
+    );
+    assert!(derive(&tx, fee, [0, 0], 4_999_000).is_none());
+    assert!(derive(&tx, fee + 1, [0, 1], 4_999_000).is_none());
+    assert!(derive(&tx, fee, [0, 1], 4_999_001).is_none());
+    let mut extra = tx.clone();
+    extra.body.add_output(output.clone());
+    assert!(derive(&extra, fee, [0, 1], 4_999_000).is_none());
+    let receipt: serde_json::Value = serde_json::from_str(
+        &bob.confirm_vault_recipient(
+            &session,
+            &address,
+            &serde_json::to_string(output).unwrap(),
+            4_999_000,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let signature = WalletMessageSchnorrSignature::new(
+        tari_common_types::types::UncompressedPublicKey::from_hex(
+            receipt["nonceHex"].as_str().unwrap(),
+        )
+        .unwrap(),
+        tari_common_types::types::PrivateKey::from_hex(receipt["signatureHex"].as_str().unwrap())
+            .unwrap(),
+    );
+    assert!(review.verify_recipient(&signature));
+    assert!(
+        !derive(&build(), fee, [0, 1], 4_999_000)
+            .unwrap()
+            .verify_recipient(&signature)
+    );
+    let check = |session: &str, hash: &str, addr: &str, amount| {
+        verify_vault_recipient_confirmation(
+            "esmeralda",
+            addr,
+            session,
+            hash,
+            amount,
+            receipt["nonceHex"].as_str().unwrap(),
+            receipt["signatureHex"].as_str().unwrap(),
+        )
+        .unwrap()
+    };
+    let hash = vault_recipient_output_hash(output.clone()).to_hex();
+    assert_eq!(
+        receipt["reviewedOutputHashHex"].as_str(),
+        Some(hash.as_str())
+    );
+    assert!(check(&session, &hash, &address, 4_999_000));
+    assert!(!check(&"13".repeat(32), &hash, &address, 4_999_000));
+    assert!(!check(&session, &"14".repeat(32), &address, 4_999_000));
+    assert!(!check(&session, &hash, &address, 4_999_001));
+    let other = WasmWallet::new("esmeralda")
+        .unwrap()
+        .get_address()
+        .unwrap()
+        .to_base58();
+    assert!(!check(&session, &hash, &other, 4_999_000));
+}
 
 fn build_two_wallet_tx() -> (Transaction, u64) {
     let alice = KeyManager::new_random().expect("alice km");

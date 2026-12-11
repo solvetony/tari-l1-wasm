@@ -40,7 +40,7 @@ use rand::{
 };
 use sha2::{Digest, Sha256};
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 use tari_crypto::{
     commitment::{ExtensionDegree, HomomorphicCommitmentFactory},
     compressed_key::CompressedKey,
@@ -63,7 +63,9 @@ use tari_utilities::ByteArray;
 use thiserror::Error;
 
 #[cfg(test)]
-static RANGE_PROOF_VERIFIER_CALLS: AtomicUsize = AtomicUsize::new(0);
+std::thread_local! {
+    static RANGE_PROOF_VERIFIER_CALLS: Cell<usize> = const { Cell::new(0) };
+}
 
 // This is deliberately distinct from the native Tari `CheckSigHashDomain` used for scripts.
 hash_domain!(
@@ -434,7 +436,7 @@ pub fn verify_synthetic(challenge: &Ggbp1Challenge, proof: &Ggbp1Proof) -> Resul
     }])
     .map_err(|error| Ggbp1Error::InvalidMinimumProof(error.to_string()))?;
     #[cfg(test)]
-    RANGE_PROOF_VERIFIER_CALLS.fetch_add(1, Ordering::Relaxed);
+    RANGE_PROOF_VERIFIER_CALLS.with(|calls| calls.set(calls.get() + 1));
     range_proof_service
         .verify_batch(vec![&proof.aggregate_minimum_proof], vec![&statement])
         .map_err(|error| Ggbp1Error::InvalidMinimumProof(error.to_string()))
@@ -1463,12 +1465,12 @@ mod tests {
             &invalid_challenge.subject_authentication_public_key,
             &subject_signature_message(&signing_transcript),
         ));
-        RANGE_PROOF_VERIFIER_CALLS.store(0, Ordering::Relaxed);
+        RANGE_PROOF_VERIFIER_CALLS.set(0);
         assert!(matches!(
             verify_synthetic(&invalid_challenge, &proof),
             Err(Ggbp1Error::InvalidMinimumProof(_))
         ));
-        assert_eq!(RANGE_PROOF_VERIFIER_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(RANGE_PROOF_VERIFIER_CALLS.get(), 1);
 
         let wire = Ggbp1WireProof {
             challenge: invalid_challenge,

@@ -29,7 +29,7 @@ use tari_common_types::{
     tari_address::{TariAddress, TariAddressFeatures},
     types::{
         ComAndPubSignature, CompressedCommitment, CompressedPublicKey, FixedHash, PrivateKey,
-        RangeProof,
+        RangeProof, WalletMessageSchnorrSignature,
     },
 };
 use tari_script::{script, TariScript};
@@ -256,6 +256,74 @@ impl WasmWallet {
 
 #[wasm_bindgen]
 impl WasmWallet {
+    /// Confirms recipient recovery only; this does not authorize the vault input.
+    #[wasm_bindgen(js_name = confirmVaultRecipient)]
+    pub fn confirm_vault_recipient(
+        &self,
+        session_id_hex: &str,
+        recipient_address: &str,
+        output_json: &str,
+        expected_amount_micro: u64,
+    ) -> Result<String, JsValue> {
+        if session_id_hex.len() != 64
+            || recipient_address.len() > 512
+            || output_json.len() > 64 * 1024
+            || expected_amount_micro == 0
+        {
+            return Err(JsValue::from_str("invalid recipient review"));
+        }
+        let session =
+            FixedHash::from_hex(session_id_hex).map_err(|e| js_err("invalid session", e))?;
+        let recipient = TariAddress::from_base58(recipient_address)
+            .map_err(|e| js_err("invalid recipient address", e))?;
+        let spend = self.key_manager.get_spend_key();
+        if !valid_vault_recipient(&recipient, self.network)
+            || recipient.public_view_key() != Some(&self.key_manager.get_view_key().pub_key)
+            || recipient.public_spend_key() != &spend.pub_key
+        {
+            return Err(JsValue::from_str(
+                "recipient address does not match the wallet",
+            ));
+        }
+        let output: TransactionOutput =
+            serde_json::from_str(output_json).map_err(|e| js_err("invalid output", e))?;
+        if !vault_recipient_output_is_plain(&output) {
+            return Err(JsValue::from_str("invalid vault recipient output"));
+        }
+        let Some((mask, amount, memo)) = self.recover_output_keys(
+            &output.commitment,
+            &output.encrypted_data,
+            &output.sender_offset_public_key,
+        )?
+        else {
+            return Err(JsValue::from_str("recipient cannot recover output"));
+        };
+        let payment_id = recipient.get_memo_field_payment_id_bytes();
+        let script_key = self
+            .key_manager
+            .stealth_address_script_spending_key(&mask, &spend.pub_key)
+            .map_err(|e| js_err("recipient script derivation failed", e))?;
+        if amount.0 != expected_amount_micro
+            || output.script != tari_script::push_pubkey_script(&script_key)
+            || (!payment_id.is_empty() && payment_id != memo.get_payment_id())
+        {
+            return Err(JsValue::from_str(
+                "recipient output does not match the payment",
+            ));
+        }
+        let output_hash = vault_recipient_output_hash(output);
+        let message = vault_recipient_message(&recipient, &session, &output_hash, amount.0);
+        let signature = self
+            .key_manager
+            .sign_message_with_spend_key(message.as_bytes(), None)
+            .map_err(|e| js_err("recipient authentication failed", e))?;
+        Ok(serde_json::json!({
+            "reviewedOutputHashHex": output_hash.to_hex(),
+            "nonceHex": signature.get_public_nonce().to_hex(),
+            "signatureHex": signature.get_signature().to_hex(),
+        })
+        .to_string())
+    }
     #[wasm_bindgen(constructor)]
     pub fn new(network: &str) -> Result<WasmWallet, JsValue> {
         let network = parse_network(network)?;
@@ -610,6 +678,212 @@ impl WasmWallet {
             FULL_CALLS.load(std::sync::atomic::Ordering::Relaxed)
         )
     }
+}
+
+fn vault_recipient_message(
+    recipient: &TariAddress,
+    session: &FixedHash,
+    output: &FixedHash,
+    amount_micro: u64,
+) -> String {
+    format!(
+        "outruna-vault-recipient-v1:{}:{}:{}:{}:{}",
+        recipient.network().as_byte(),
+        recipient.to_base58(),
+        session.to_hex(),
+        output.to_hex(),
+        amount_micro,
+    )
+}
+
+/// The aggregate metadata signature is added after recipient review.
+pub(crate) fn valid_vault_recipient(recipient: &TariAddress, network: Network) -> bool {
+    recipient.network() == network
+        && recipient
+            .features()
+            .contains(TariAddressFeatures::ONE_SIDED)
+        && recipient.public_view_key().is_some_and(|key| {
+            *key != CompressedPublicKey::default() && key.to_public_key().is_ok()
+        })
+        && *recipient.public_spend_key() != CompressedPublicKey::default()
+        && recipient.public_spend_key().to_public_key().is_ok()
+}
+
+fn vault_recipient_output_is_plain(output: &TransactionOutput) -> bool {
+    use tari_transaction_components::crypto_factories::CryptoFactories;
+    output.features == OutputFeatures::default()
+        && output.covenant == Covenant::default()
+        && output.minimum_value_promise == MicroMinotari::zero()
+        && output
+            .verify_range_proof(&CryptoFactories::default().range_proof)
+            .is_ok()
+}
+
+pub fn vault_recipient_output_hash(mut output: TransactionOutput) -> FixedHash {
+    output.metadata_signature = Default::default();
+    output.hash()
+}
+
+/// Derive the session ID from the actual candidate and locally pinned review terms.
+/// This checks the sweep shape and kernel balance, not ownership or quorum authorization.
+pub struct VaultSweepReview {
+    session: FixedHash,
+    output: FixedHash,
+    recipient: TariAddress,
+    amount_micro: u64,
+}
+
+impl VaultSweepReview {
+    pub fn session_id(&self) -> &FixedHash {
+        &self.session
+    }
+
+    pub fn verify_recipient(&self, confirmation: &WalletMessageSchnorrSignature) -> bool {
+        verify_vault_receipt(
+            &self.recipient,
+            &self.session,
+            &self.output,
+            self.amount_micro,
+            confirmation,
+        )
+    }
+}
+
+pub fn review_vault_sweep(
+    policy: &crate::vault::VaultPolicy,
+    quorum: [usize; 2],
+    attempt: &FixedHash,
+    resolved_input: &TransactionOutput,
+    input_mask: &PrivateKey,
+    recipient: &TariAddress,
+    amount_micro: u64,
+    fee_micro: u64,
+    tx: &tari_transaction_components::transaction_components::Transaction,
+) -> Option<VaultSweepReview> {
+    use tari_common_types::types::CommitmentFactory;
+    use tari_crypto::commitment::HomomorphicCommitmentFactory;
+    let [input] = tx.body.inputs().as_slice() else {
+        return None;
+    };
+    let [output] = tx.body.outputs().as_slice() else {
+        return None;
+    };
+    let [kernel] = tx.body.kernels().as_slice() else {
+        return None;
+    };
+    let network = policy.network();
+    let quorum_key = policy.quorum(quorum)?;
+    let input_hash = resolved_input.hash();
+    if attempt == &FixedHash::zero()
+        || !policy.matches_output(resolved_input)
+        || !valid_vault_recipient(recipient, network)
+        || input.output_hash() != input_hash
+        || kernel.fee.0 != fee_micro
+        || amount_micro == 0
+        || !kernel.features.is_empty()
+        || kernel.lock_height != 0
+        || kernel.burn_commitment.is_some()
+        || !vault_recipient_output_is_plain(output)
+    {
+        return None;
+    }
+    kernel.verify_signature().ok()?;
+    let spent = resolved_input.commitment.to_commitment().ok()?;
+    let paid = output.commitment.to_commitment().ok()?;
+    let excess = kernel.excess.to_commitment().ok()?;
+    let factory = CommitmentFactory::default();
+    let offset = factory.commit_value(&tx.offset, 0);
+    let fee = factory.commit_value(&PrivateKey::default(), fee_micro);
+    if factory.commit_value(input_mask, amount_micro.checked_add(fee_micro)?) != spent
+        || &(&paid - &spent) + &fee != &excess + &offset
+    {
+        return None;
+    }
+    let output = vault_recipient_output_hash(output.clone());
+    let digest = crate::hashing::blake2b_256_hex(
+        format!(
+            "outruna-vault-sweep-v1:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            network.as_byte(),
+            policy.id().to_hex(),
+            attempt.to_hex(),
+            input_hash.to_hex(),
+            quorum[0],
+            quorum[1],
+            quorum_key.to_hex(),
+            recipient.to_base58(),
+            amount_micro,
+            fee_micro,
+            output.to_hex(),
+            kernel.hash().to_hex(),
+            tx.offset.to_hex(),
+        )
+        .as_bytes(),
+    );
+    Some(VaultSweepReview {
+        session: FixedHash::from_hex(&digest).ok()?,
+        output,
+        recipient: recipient.clone(),
+        amount_micro,
+    })
+}
+
+#[wasm_bindgen(js_name = verifyVaultRecipientConfirmation)]
+pub fn verify_vault_recipient_confirmation(
+    network: &str,
+    address: &str,
+    session_id_hex: &str,
+    output_hash_hex: &str,
+    amount_micro: u64,
+    nonce_hex: &str,
+    signature_hex: &str,
+) -> Result<bool, JsValue> {
+    if address.len() > 512
+        || [session_id_hex, output_hash_hex, nonce_hex, signature_hex]
+            .iter()
+            .any(|s| s.len() != 64)
+    {
+        return Ok(false);
+    }
+    let network = Network::from_str(network).map_err(|e| js_err("invalid network", e))?;
+    let address =
+        TariAddress::from_base58(address).map_err(|e| js_err("invalid recipient address", e))?;
+    if address.network() != network {
+        return Ok(false);
+    }
+    let session = FixedHash::from_hex(session_id_hex).map_err(|e| js_err("invalid session", e))?;
+    let output =
+        FixedHash::from_hex(output_hash_hex).map_err(|e| js_err("invalid output hash", e))?;
+    let nonce = CompressedPublicKey::from_hex(nonce_hex)
+        .map_err(|e| js_err("invalid nonce", e))?
+        .to_public_key()
+        .map_err(|e| js_err("invalid nonce", e))?;
+    let scalar = PrivateKey::from_hex(signature_hex).map_err(|e| js_err("invalid signature", e))?;
+    Ok(verify_vault_receipt(
+        &address,
+        &session,
+        &output,
+        amount_micro,
+        &WalletMessageSchnorrSignature::new(nonce, scalar),
+    ))
+}
+
+fn verify_vault_receipt(
+    address: &TariAddress,
+    session: &FixedHash,
+    output: &FixedHash,
+    amount_micro: u64,
+    signature: &WalletMessageSchnorrSignature,
+) -> bool {
+    let Ok(public) = address.public_spend_key().to_public_key() else {
+        return false;
+    };
+    amount_micro != 0
+        && valid_vault_recipient(address, address.network())
+        && *signature.get_public_nonce() != Default::default()
+        && signature.verify(
+            &public,
+            vault_recipient_message(address, session, output, amount_micro).as_bytes(),
+        )
 }
 
 static COMPACT_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
