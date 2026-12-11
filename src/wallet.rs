@@ -660,6 +660,35 @@ impl WasmWallet {
         })
     }
 
+    /// Creates a vault input: a policy-script UTXO plus the commitment mask for the deposit record.
+    /// The returned `inputMaskHex` is a secret — seal it and do not leave it in JS state.
+    #[wasm_bindgen(js_name = createVaultInput)]
+    pub fn create_vault_input(
+        &self,
+        policy_record: &str,
+        value_micro: u64,
+    ) -> Result<String, JsValue> {
+        if self.is_view_only() {
+            return Err(JsValue::from_str(
+                "view-only wallet cannot create vault inputs",
+            ));
+        }
+        let policy = crate::vault::wasm::parse_policy_record(policy_record)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let (output, input_mask) =
+            create_vault_input_impl(&self.key_manager, &policy, value_micro)
+                .map_err(|e| JsValue::from_str(&e))?;
+        let output_json =
+            serde_json::to_string(&output).map_err(|e| js_err("vault input serialize", e))?;
+        Ok(serde_json::json!({
+            "outputJson": output_json,
+            "inputMaskHex": input_mask.to_hex(),
+            "valueMicro": value_micro.to_string(),
+            "policyIdHex": policy.id().to_hex(),
+        })
+        .to_string())
+    }
+
     /// Debug: hashes range-proof hex with Tari's domain hasher (matches chain rangeproof_hash).
     #[wasm_bindgen(js_name = debugHashRangeProof)]
     pub fn debug_hash_range_proof(range_proof_hex: &str) -> Result<String, JsValue> {
@@ -955,6 +984,160 @@ pub fn create_self_utxo_impl(
         MemoField::new_empty(),
         km,
     )
+}
+
+/// Builds a vault input (policy-script UTXO) with a known commitment mask.
+/// The output is spendable by the enrolled quorum; `input_mask` is the deposit-record secret.
+pub fn create_vault_input_impl(
+    km: &KeyManager,
+    policy: &crate::vault::VaultPolicy,
+    value_micro: u64,
+) -> Result<
+    (
+        tari_transaction_components::transaction_components::TransactionOutput,
+        PrivateKey,
+    ),
+    String,
+> {
+    use tari_crypto::keys::SecretKey as _;
+    use tari_transaction_components::key_manager::SecretTransactionKeyManagerInterface;
+
+    let (mask_key, script_key) = km
+        .get_next_commitment_mask_and_script_key()
+        .map_err(|e| format!("vault input mask: {e}"))?;
+    let input_mask = km
+        .get_private_key(&mask_key.key_id)
+        .map_err(|e| format!("vault input mask: {e}"))?;
+    let sender_offset = km
+        .get_random_key(None, None)
+        .map_err(|e| format!("vault input sender offset: {e}"))?;
+    let sender_offset_public = km
+        .get_public_key_at_key_id(&sender_offset.key_id)
+        .map_err(|e| format!("vault input sender offset: {e}"))?;
+    let value = MicroMinotari::from(value_micro);
+    let script = policy.script().map_err(|e| format!("policy script: {e}"))?;
+    let encrypted_data = km
+        .encrypt_data_for_recovery(&mask_key.key_id, None, value.as_u64(), MemoField::new_empty())
+        .map_err(|e| format!("vault input encryption: {e}"))?;
+    let features = OutputFeatures::default();
+    let covenant = Covenant::default();
+    let message = TransactionOutput::metadata_signature_message_from_parts(
+        TransactionOutputVersion::get_current_version(),
+        &script,
+        &features,
+        &covenant,
+        &encrypted_data,
+        &MicroMinotari::zero(),
+    );
+    let metadata_sig = km
+        .get_metadata_signature(
+            &mask_key.key_id,
+            &value.into(),
+            &sender_offset.key_id,
+            TransactionOutputVersion::get_current_version(),
+            &message,
+            features.range_proof_type,
+        )
+        .map_err(|e| format!("vault input metadata signature: {e}"))?;
+    let wallet_output = WalletOutput::new_current_version(
+        value,
+        mask_key.key_id,
+        features,
+        script,
+        Default::default(),
+        script_key.key_id,
+        sender_offset_public,
+        metadata_sig,
+        0,
+        covenant,
+        encrypted_data,
+        MicroMinotari::zero(),
+        MemoField::new_empty(),
+        km,
+    )
+    .map_err(|e| format!("vault input build: {e}"))?;
+    let output = wallet_output
+        .to_transaction_output()
+        .map_err(|e| format!("vault input convert: {e}"))?;
+    Ok((output, input_mask))
+}
+
+/// Funds a vault by spending wallet inputs into a policy-script UTXO.
+/// Returns the signed funding transaction plus the deposit record (output + mask).
+pub fn build_vault_funding(
+    km: &KeyManager,
+    network: Network,
+    inputs: Vec<WalletOutput>,
+    policy: &crate::vault::VaultPolicy,
+    amount_micro: u64,
+    fee_micro: u64,
+    destination: &TariAddress,
+) -> Result<
+    (
+        tari_transaction_components::transaction_components::Transaction,
+        tari_transaction_components::transaction_components::TransactionOutput,
+        PrivateKey,
+    ),
+    String,
+> {
+    use tari_transaction_components::{
+        TransactionBuilder,
+        key_manager::SecretTransactionKeyManagerInterface,
+        transaction_builder::RecipientSpec,
+    };
+
+    if inputs.is_empty() {
+        return Err("at least one input is required".to_string());
+    }
+    set_current_network(network).map_err(|_| "invalid network".to_string())?;
+    let constants = constants_for_height(network, 100);
+    let mut builder =
+        TransactionBuilder::new(constants, km.clone(), network).map_err(|e| e.to_string())?;
+    builder
+        .with_fee(fee_micro.into())
+        .with_change_required();
+    for input in inputs {
+        builder.with_input(input).map_err(|e| e.to_string())?;
+    }
+    let script = policy.script().map_err(|e| format!("policy script: {e}"))?;
+    builder
+        .with_recipient_spec(
+            RecipientSpec::stealth(
+                destination.clone(),
+                amount_micro.into(),
+                Default::default(),
+                Default::default(),
+            )
+            .with_script(script),
+        )
+        .map_err(|e| e.to_string())?;
+    builder
+        .reserve_sender_offset_keys(&[])
+        .map_err(|e| e.to_string())?;
+    let built = builder.build().map_err(|e| e.to_string())?;
+    let tx = built.transaction;
+    let mut deposit = None;
+    for output in tx.body.outputs() {
+        if policy.matches_output(output) {
+            deposit = Some(output.clone());
+            break;
+        }
+    }
+    let deposit_output = deposit.ok_or_else(|| "funding did not create a policy output".to_string())?;
+    // Recover the deposit mask from the wallet (stealth DH to our own address).
+    let recovered = km
+        .try_output_key_recovery(
+            &deposit_output.commitment,
+            &deposit_output.encrypted_data,
+            &deposit_output.sender_offset_public_key,
+        )
+        .map_err(|e| format!("deposit mask recovery: {e}"))?
+        .ok_or_else(|| "cannot recover vault deposit mask".to_string())?;
+    let (key_id, _value, _memo, _prov) = recovered;
+    let input_mask = km
+        .get_private_key(&key_id)
+        .map_err(|e| format!("deposit mask: {e}"))?;
+    Ok((tx, deposit_output, input_mask))
 }
 
 /// Core transaction-building logic shared by the WASM bindings and native tests.
@@ -1341,6 +1524,77 @@ impl WasmTxBuilder {
             change_value_micro,
             change_commitment_hex,
         })
+    }
+}
+
+/// Collects wallet inputs and funds a policy-script vault UTXO.
+#[wasm_bindgen]
+pub struct WasmVaultFundingBuilder {
+    wallet: WasmWallet,
+    policy_record: String,
+    inputs: Vec<WalletOutput>,
+    amount_micro: u64,
+    fee_micro: u64,
+}
+
+#[wasm_bindgen]
+impl WasmVaultFundingBuilder {
+    #[wasm_bindgen(constructor)]
+    pub fn new(wallet: &WasmWallet, policy_record: &str) -> Result<WasmVaultFundingBuilder, JsValue> {
+        if wallet.is_view_only() {
+            return Err(JsValue::from_str("view-only wallet cannot fund a vault"));
+        }
+        let _ = crate::vault::wasm::parse_policy_record(policy_record)
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(WasmVaultFundingBuilder {
+            wallet: wallet.clone(),
+            policy_record: policy_record.to_string(),
+            inputs: Vec::new(),
+            amount_micro: 0,
+            fee_micro: 0,
+        })
+    }
+
+    #[wasm_bindgen(js_name = addInput)]
+    pub fn add_input(&mut self, input: &WasmWalletOutput) {
+        self.inputs.push(input.inner.clone());
+    }
+
+    #[wasm_bindgen(js_name = withAmount)]
+    pub fn with_amount(&mut self, amount_micro: u64) {
+        self.amount_micro = amount_micro;
+    }
+
+    #[wasm_bindgen(js_name = withFee)]
+    pub fn with_fee(&mut self, fee_micro: u64) {
+        self.fee_micro = fee_micro;
+    }
+
+    /// Builds the funding transaction and deposit record. Explicit call — never auto-broadcasts.
+    #[wasm_bindgen]
+    pub fn build(&self) -> Result<String, JsValue> {
+        let policy = crate::vault::wasm::parse_policy_record(&self.policy_record)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let destination = TariAddress::from_base58(&self.wallet.get_address().unwrap().to_base58())
+            .map_err(|e| js_err("destination", e))?;
+        let (tx, output, input_mask) = build_vault_funding(
+            &self.wallet.key_manager,
+            self.wallet.network,
+            self.inputs.clone(),
+            &policy,
+            self.amount_micro,
+            self.fee_micro,
+            &destination,
+        )
+        .map_err(|e| JsValue::from_str(&e))?;
+        Ok(serde_json::json!({
+            "transactionJson": serde_json::to_string(&tx).map_err(|e| js_err("tx", e))?,
+            "outputJson": serde_json::to_string(&output).map_err(|e| js_err("output", e))?,
+            "inputMaskHex": input_mask.to_hex(),
+            "valueMicro": self.amount_micro.to_string(),
+            "policyIdHex": policy.id().to_hex(),
+        })
+        .to_string())
     }
 }
 

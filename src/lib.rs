@@ -47,3 +47,5 @@ pub use schnorr::WasmSchnorrSignature;
 pub use wallet::{
     WasmSignedTransaction, WasmTxBuilder, WasmViewedOutput, WasmWallet, WasmWalletOutput,
 };
+
+pub use vault::wasm::{WasmVaultAssembler, WasmVaultSigner};

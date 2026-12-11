@@ -130,20 +130,40 @@ async fn stock_localnet_accepts_each_vault_quorum_and_recipient_recovers() {
         WalletMessageSchnorrSignature::sign(&members[i], id.as_bytes(), &mut rand::rng()).unwrap()
     });
     let policy = VaultPolicy::enroll(network, keys, &proofs).unwrap();
+    let tip_before = match block_outputs_opt(&mut client, 1).await {
+        Some(_) => {
+            let mut h = 1u64;
+            while block_outputs_opt(&mut client, h + 1).await.is_some() {
+                h += 1;
+            }
+            h
+        }
+        None => 0,
+    };
     mine(4);
-    let coinbase = block_outputs(&mut client, 1)
-        .await
-        .into_iter()
-        .find(|output| output.is_coinbase())
-        .unwrap();
-    let (mask, value, memo, _) = miner
-        .try_output_key_recovery(
-            &coinbase.commitment,
-            &coinbase.encrypted_data,
-            &coinbase.sender_offset_public_key,
-        )
-        .unwrap()
-        .unwrap();
+    let mut recovered = None;
+    // Only coinbases mined by THIS run's miner are recoverable; older heights may
+    // belong to previous runs whose payment addresses we do not hold.
+    for height in (tip_before + 1)..=(tip_before + 8) {
+        let Some(outputs) = block_outputs_opt(&mut client, height).await else {
+            continue;
+        };
+        for output in outputs.into_iter().filter(|o| o.is_coinbase()) {
+            if let Ok(Some(found)) = miner.try_output_key_recovery(
+                &output.commitment,
+                &output.encrypted_data,
+                &output.sender_offset_public_key,
+            ) {
+                recovered = Some((found, output));
+                break;
+            }
+        }
+        if recovered.is_some() {
+            break;
+        }
+    }
+    let ((mask, value, memo, _), coinbase) =
+        recovered.expect("no recoverable coinbase from this run's miner");
     let reward = WalletOutput::new_imported(value, mask, memo, coinbase, &miner).unwrap();
     let mut funding =
         TransactionBuilder::new(constants_for_height(network, 5), miner.clone(), network).unwrap();
@@ -168,12 +188,37 @@ async fn stock_localnet_accepts_each_vault_quorum_and_recipient_recovers() {
     funding.reserve_sender_offset_keys(&[]).unwrap();
     submit(&mut client, &funding.build().unwrap().transaction).await;
     mine(1);
-    let vaults: Vec<_> = block_outputs(&mut client, 5)
-        .await
-        .into_iter()
-        .filter(|output| policy.matches_output(output))
-        .collect();
+    let mut vaults = Vec::new();
+    for height in (tip_before + 1)..=(tip_before + 16) {
+        let Some(outputs) = block_outputs_opt(&mut client, height).await else {
+            continue;
+        };
+        for output in outputs {
+            if policy.matches_output(&output) {
+                vaults.push(output);
+            }
+        }
+    }
     assert_eq!(vaults.len(), 3);
+    // A member outside the quorum cannot take a commitment slot.
+    {
+        let nonces = MaskNonces::fresh();
+        let mut attempt = [0u8; 32];
+        rand::fill(&mut attempt);
+        let probe = VaultRound::new(
+            policy.clone(),
+            [0, 1],
+            FixedHash::new(attempt),
+            vaults[0].clone(),
+            destination.clone(),
+            1_000,
+            100,
+            nonces.commitments(),
+        )
+        .unwrap();
+        assert!(probe.commit(2, members[2].clone()).is_none(), "member 2 is not in quorum [0,1]");
+    }
+
     for (index, (input, pair)) in vaults.iter().zip([[0, 1], [0, 2], [1, 2]]).enumerate() {
         let (mask, value, _, _) = miner
             .try_output_key_recovery(
@@ -190,11 +235,11 @@ async fn stock_localnet_accepts_each_vault_quorum_and_recipient_recovers() {
         rand::fill(&mut attempt);
         let amount = VAULT_VALUE - SWEEP_FEE;
         let round = VaultRound::new(
-            &policy,
+            policy.clone(),
             pair,
             FixedHash::new(attempt),
-            input,
-            &destination,
+            input.clone(),
+            destination.clone(),
             amount,
             SWEEP_FEE,
             nonces.commitments(),
@@ -231,7 +276,7 @@ async fn stock_localnet_accepts_each_vault_quorum_and_recipient_recovers() {
             .unwrap();
         let gates = [first.gate_signature(), second.gate_signature()];
         let partials = [first.sign(&gates).unwrap(), second.sign(&gates).unwrap()];
-        let height = 6 + index as u64;
+        let height = tip_before + 16 + index as u64;
         let finalized = round
             .finalize(
                 &commitments,
@@ -248,11 +293,17 @@ async fn stock_localnet_accepts_each_vault_quorum_and_recipient_recovers() {
         submit(&mut client, &finalized).await;
         mine(1);
         let hash = finalized.body.outputs()[0].hash();
-        let mined = block_outputs(&mut client, height)
-            .await
-            .into_iter()
-            .find(|output| output.hash() == hash)
-            .unwrap();
+        let mut mined = None;
+        for height in (tip_before + 1)..=(tip_before + 24) {
+            let Some(outputs) = block_outputs_opt(&mut client, height).await else {
+                continue;
+            };
+            if let Some(found) = outputs.into_iter().find(|output| output.hash() == hash) {
+                mined = Some(found);
+                break;
+            }
+        }
+        let mined = mined.expect("sweep output must appear in a mined block");
         let recovered = recipient
             .view_output(
                 &mined.commitment.to_hex(),
@@ -268,25 +319,29 @@ async fn block_outputs(
     client: &mut BaseNodeClient<tonic::transport::Channel>,
     height: u64,
 ) -> Vec<TransactionOutput> {
-    client
+    block_outputs_opt(client, height).await.unwrap_or_default()
+}
+
+async fn block_outputs_opt(
+    client: &mut BaseNodeClient<tonic::transport::Channel>,
+    height: u64,
+) -> Option<Vec<TransactionOutput>> {
+    let mut stream = client
         .get_blocks(GetBlocksRequest {
             heights: vec![height],
         })
         .await
-        .unwrap()
-        .into_inner()
-        .message()
-        .await
-        .unwrap()
-        .unwrap()
-        .block
-        .unwrap()
-        .body
-        .unwrap()
-        .outputs
-        .into_iter()
-        .map(|output| output.try_into().unwrap())
-        .collect()
+        .ok()?
+        .into_inner();
+    let message = stream.message().await.ok()??;
+    let block = message.block?;
+    let body = block.body?;
+    Some(
+        body.outputs
+            .into_iter()
+            .map(|output| output.try_into().ok())
+            .collect::<Option<Vec<_>>>()?,
+    )
 }
 
 async fn submit(

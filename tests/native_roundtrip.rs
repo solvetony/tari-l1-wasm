@@ -40,20 +40,9 @@ use tari_transaction_components::{
 use tari_utilities::ByteArray;
 
 // ---------------------------------------------------------------------------
-// Mirror proto definitions (field numbers/types match tari's protos exactly)
+// Mirror proto definitions (field numbers/types match tari.rpc — the gRPC
+// SubmitTransactionRequest schema, which differs from tari.types).
 // ---------------------------------------------------------------------------
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct MirrorPrivateKey {
-    #[prost(bytes = "vec", optional, tag = "1")]
-    pub data: Option<Vec<u8>>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct MirrorCommitment {
-    #[prost(bytes = "vec", optional, tag = "1")]
-    pub data: Option<Vec<u8>>,
-}
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct MirrorRangeProof {
@@ -97,58 +86,67 @@ pub struct MirrorOutputFeatures {
     pub range_proof_type: Option<u32>,
 }
 
+/// tari.rpc.TransactionOutput: commitment is raw bytes at tag 2; script at 5.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct MirrorTransactionOutput {
     #[prost(message, optional, tag = "1")]
     pub features: Option<MirrorOutputFeatures>,
-    #[prost(message, optional, tag = "2")]
-    pub commitment: Option<MirrorCommitment>,
+    #[prost(bytes = "vec", optional, tag = "2")]
+    pub commitment: Option<Vec<u8>>,
     #[prost(message, optional, tag = "3")]
     pub range_proof: Option<MirrorRangeProof>,
     #[prost(bytes = "vec", optional, tag = "4")]
-    pub script: Option<Vec<u8>>,
+    pub hash: Option<Vec<u8>>,
     #[prost(bytes = "vec", optional, tag = "5")]
+    pub script: Option<Vec<u8>>,
+    #[prost(bytes = "vec", optional, tag = "6")]
     pub sender_offset_public_key: Option<Vec<u8>>,
-    #[prost(message, optional, tag = "6")]
+    #[prost(message, optional, tag = "7")]
     pub metadata_signature: Option<MirrorComAndPubSignature>,
-    #[prost(bytes = "vec", optional, tag = "7")]
+    #[prost(bytes = "vec", optional, tag = "8")]
     pub covenant: Option<Vec<u8>>,
-    #[prost(uint32, optional, tag = "8")]
+    #[prost(uint32, optional, tag = "9")]
     pub version: Option<u32>,
-    #[prost(bytes = "vec", optional, tag = "9")]
+    #[prost(bytes = "vec", optional, tag = "10")]
     pub encrypted_data: Option<Vec<u8>>,
-    #[prost(uint64, optional, tag = "10")]
+    #[prost(uint64, optional, tag = "11")]
     pub minimum_value_promise: Option<u64>,
 }
 
+/// tari.rpc.TransactionInput: script_signature is tag 7 (tari.types uses 6).
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct MirrorTransactionInput {
     #[prost(message, optional, tag = "1")]
     pub features: Option<MirrorOutputFeatures>,
-    #[prost(message, optional, tag = "2")]
-    pub commitment: Option<MirrorCommitment>,
+    #[prost(bytes = "vec", optional, tag = "2")]
+    pub commitment: Option<Vec<u8>>,
     #[prost(bytes = "vec", optional, tag = "3")]
-    pub script: Option<Vec<u8>>,
+    pub hash: Option<Vec<u8>>,
     #[prost(bytes = "vec", optional, tag = "4")]
+    pub script: Option<Vec<u8>>,
+    #[prost(bytes = "vec", optional, tag = "5")]
     pub input_data: Option<Vec<u8>>,
-    #[prost(message, optional, tag = "6")]
+    #[prost(message, optional, tag = "7")]
     pub script_signature: Option<MirrorComAndPubSignature>,
-    #[prost(bytes = "vec", optional, tag = "7")]
+    #[prost(bytes = "vec", optional, tag = "8")]
     pub sender_offset_public_key: Option<Vec<u8>>,
     #[prost(bytes = "vec", optional, tag = "9")]
+    pub output_hash: Option<Vec<u8>>,
+    #[prost(bytes = "vec", optional, tag = "10")]
     pub covenant: Option<Vec<u8>>,
-    #[prost(uint32, optional, tag = "10")]
+    #[prost(uint32, optional, tag = "11")]
     pub version: Option<u32>,
-    #[prost(bytes = "vec", optional, tag = "11")]
+    #[prost(bytes = "vec", optional, tag = "12")]
     pub encrypted_data: Option<Vec<u8>>,
-    #[prost(uint64, optional, tag = "12")]
+    #[prost(uint64, optional, tag = "13")]
     pub minimum_value_promise: Option<u64>,
-    #[prost(message, optional, tag = "13")]
+    #[prost(message, optional, tag = "14")]
     pub metadata_signature: Option<MirrorComAndPubSignature>,
-    #[prost(bytes = "vec", optional, tag = "14")]
+    #[prost(bytes = "vec", optional, tag = "15")]
     pub rangeproof_hash: Option<Vec<u8>>,
 }
 
+/// tari.rpc.TransactionKernel: excess is raw bytes at tag 6.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct MirrorTransactionKernel {
     #[prost(uint32, optional, tag = "1")]
@@ -157,11 +155,11 @@ pub struct MirrorTransactionKernel {
     pub fee: Option<u64>,
     #[prost(uint64, optional, tag = "3")]
     pub lock_height: Option<u64>,
-    #[prost(message, optional, tag = "6")]
-    pub excess: Option<MirrorCommitment>,
+    #[prost(bytes = "vec", optional, tag = "6")]
+    pub excess: Option<Vec<u8>>,
     #[prost(message, optional, tag = "7")]
     pub excess_sig: Option<MirrorSignature>,
-    #[prost(uint32, optional, tag = "8")]
+    #[prost(uint32, optional, tag = "9")]
     pub version: Option<u32>,
 }
 
@@ -175,14 +173,15 @@ pub struct MirrorAggregateBody {
     pub kernels: Vec<MirrorTransactionKernel>,
 }
 
+/// tari.rpc.Transaction: offset/script_offset are raw bytes.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct MirrorTransaction {
-    #[prost(message, optional, tag = "1")]
-    pub offset: Option<MirrorPrivateKey>,
+    #[prost(bytes = "vec", optional, tag = "1")]
+    pub offset: Option<Vec<u8>>,
     #[prost(message, optional, tag = "2")]
     pub body: Option<MirrorAggregateBody>,
-    #[prost(message, optional, tag = "3")]
-    pub script_offset: Option<MirrorPrivateKey>,
+    #[prost(bytes = "vec", optional, tag = "3")]
+    pub script_offset: Option<Vec<u8>>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -420,13 +419,13 @@ fn proto_bytes_decode_to_expected_fields() {
     let direct = MirrorTransaction::decode(tx_bytes.as_slice()).expect("decode tx");
     assert_eq!(decoded, direct, "wrapped and raw encodings must agree");
 
-    // offset / script_offset round-trip
+    // offset / script_offset round-trip (raw bytes in tari.rpc)
     assert_eq!(
-        decoded.offset.as_ref().and_then(|o| o.data.clone()).unwrap(),
+        decoded.offset.clone().unwrap(),
         tx.offset.as_bytes().to_vec()
     );
     assert_eq!(
-        decoded.script_offset.as_ref().and_then(|o| o.data.clone()).unwrap(),
+        decoded.script_offset.clone().unwrap(),
         tx.script_offset.as_bytes().to_vec()
     );
 
@@ -443,7 +442,7 @@ fn proto_bytes_decode_to_expected_fields() {
     assert_eq!(kernel.lock_height.unwrap_or(0), native_kernel.lock_height);
     assert_eq!(kernel.version.unwrap_or(0), native_kernel.version as u32);
     assert_eq!(
-        kernel.excess.as_ref().and_then(|e| e.data.clone()).unwrap(),
+        kernel.excess.clone().unwrap(),
         native_kernel.excess.as_bytes().to_vec()
     );
     assert_eq!(
@@ -462,7 +461,7 @@ fn proto_bytes_decode_to_expected_fields() {
     // Output fields: commitment + range proof present and well-sized
     for (mirror, native) in body.outputs.iter().zip(tx.body.outputs()) {
         assert_eq!(
-            mirror.commitment.as_ref().and_then(|c| c.data.clone()).unwrap(),
+            mirror.commitment.clone().unwrap(),
             native.commitment.as_bytes().to_vec()
         );
         assert!(mirror.range_proof.is_some(), "range proof required");

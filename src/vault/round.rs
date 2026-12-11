@@ -41,33 +41,34 @@ use crate::{
 };
 use sweep::{MaskCommitments, VaultPartial};
 
-pub struct VaultRound<'a> {
-    policy: &'a VaultPolicy,
+#[derive(Clone)]
+pub struct VaultRound {
+    policy: VaultPolicy,
     quorum: [usize; 2],
     attempt: FixedHash,
-    input: &'a TransactionOutput,
-    recipient: &'a TariAddress,
+    input: TransactionOutput,
+    recipient: TariAddress,
     amount: u64,
     fee: u64,
     context: FixedHash,
     masks: MaskCommitments,
 }
 
-impl<'a> VaultRound<'a> {
+impl VaultRound {
     pub fn new(
-        policy: &'a VaultPolicy,
+        policy: VaultPolicy,
         quorum: [usize; 2],
         attempt: FixedHash,
-        input: &'a TransactionOutput,
-        recipient: &'a TariAddress,
+        input: TransactionOutput,
+        recipient: TariAddress,
         amount: u64,
         fee: u64,
         masks: MaskCommitments,
     ) -> Option<Self> {
         policy.quorum(quorum)?;
         if attempt == FixedHash::zero()
-            || !policy.matches_output(input)
-            || !valid_vault_recipient(recipient, policy.network())
+            || !policy.matches_output(&input)
+            || !valid_vault_recipient(&recipient, policy.network())
             || !masks.valid()
             || amount == 0
             || amount.checked_add(fee).is_none()
@@ -103,7 +104,43 @@ impl<'a> VaultRound<'a> {
         })
     }
 
-    pub fn commit(&self, member: usize, key: PrivateKey) -> Option<CommittedSigner<'_>> {
+    pub fn context(&self) -> &FixedHash {
+        &self.context
+    }
+
+    pub fn policy(&self) -> &VaultPolicy {
+        &self.policy
+    }
+
+    pub fn quorum_pair(&self) -> [usize; 2] {
+        self.quorum
+    }
+
+    pub fn attempt(&self) -> &FixedHash {
+        &self.attempt
+    }
+
+    pub fn input(&self) -> &TransactionOutput {
+        &self.input
+    }
+
+    pub fn recipient(&self) -> &TariAddress {
+        &self.recipient
+    }
+
+    pub fn amount(&self) -> u64 {
+        self.amount
+    }
+
+    pub fn fee(&self) -> u64 {
+        self.fee
+    }
+
+    pub fn masks(&self) -> &MaskCommitments {
+        &self.masks
+    }
+
+    pub fn commit(&self, member: usize, key: PrivateKey) -> Option<CommittedSigner> {
         let public_key = UncompressedPublicKey::from_secret_key(&key);
         if !self.quorum.contains(&member)
             || self.policy.members.get(member)?.to_public_key().ok()? != public_key
@@ -127,7 +164,7 @@ impl<'a> VaultRound<'a> {
         let signature =
             WalletMessageSchnorrSignature::sign(&key, hash.as_bytes(), &mut rng).ok()?;
         Some(CommittedSigner {
-            round: self,
+            round: self.clone(),
             member,
             key,
             sender_offset,
@@ -202,18 +239,18 @@ impl<'a> VaultRound<'a> {
 
 #[derive(Clone)]
 pub struct VaultCommitment {
-    context: FixedHash,
-    hash: FixedHash,
-    signature: WalletMessageSchnorrSignature,
+    pub context: FixedHash,
+    pub hash: FixedHash,
+    pub signature: WalletMessageSchnorrSignature,
 }
 
 #[derive(Clone)]
 pub struct VaultReveal {
-    sender_offset: UncompressedPublicKey,
-    script_nonce: UncompressedPublicKey,
-    metadata_nonce: UncompressedPublicKey,
-    dh_share: UncompressedPublicKey,
-    dh_proof: RecipientDhProof,
+    pub sender_offset: UncompressedPublicKey,
+    pub script_nonce: UncompressedPublicKey,
+    pub metadata_nonce: UncompressedPublicKey,
+    pub dh_share: UncompressedPublicKey,
+    pub dh_proof: RecipientDhProof,
 }
 
 impl VaultReveal {
@@ -235,8 +272,8 @@ impl VaultReveal {
     }
 }
 
-pub struct CommittedSigner<'a> {
-    round: &'a VaultRound<'a>,
+pub struct CommittedSigner {
+    round: VaultRound,
     member: usize,
     key: PrivateKey,
     sender_offset: PrivateKey,
@@ -246,12 +283,12 @@ pub struct CommittedSigner<'a> {
     commitment: VaultCommitment,
 }
 
-impl<'a> CommittedSigner<'a> {
+impl CommittedSigner {
     pub fn commitment(&self) -> VaultCommitment {
         self.commitment.clone()
     }
 
-    pub fn reveal(self, commitments: [VaultCommitment; 2]) -> Option<RevealedSigner<'a>> {
+    pub fn reveal(self, commitments: [VaultCommitment; 2]) -> Option<RevealedSigner> {
         let slot = self
             .round
             .quorum
@@ -270,14 +307,18 @@ impl<'a> CommittedSigner<'a> {
     }
 }
 
-pub struct RevealedSigner<'a> {
-    committed: CommittedSigner<'a>,
+pub struct RevealedSigner {
+    committed: CommittedSigner,
     commitments: [VaultCommitment; 2],
 }
 
-impl<'a> RevealedSigner<'a> {
+impl RevealedSigner {
     pub fn public_shares(&self) -> VaultReveal {
         self.committed.reveal.clone()
+    }
+
+    pub fn commitments(&self) -> [VaultCommitment; 2] {
+        self.commitments.clone()
     }
 
     pub fn approve(
@@ -286,7 +327,7 @@ impl<'a> RevealedSigner<'a> {
         proposal: &Transaction,
         input_mask: &PrivateKey,
         receipt: &WalletMessageSchnorrSignature,
-    ) -> Option<ApprovedSigner<'a>> {
+    ) -> Option<ApprovedSigner> {
         let review = self.committed.round.verify_proposal(
             &self.commitments,
             reveals,
@@ -310,15 +351,15 @@ impl<'a> RevealedSigner<'a> {
     }
 }
 
-pub struct ApprovedSigner<'a> {
-    approved: CommittedSigner<'a>,
+pub struct ApprovedSigner {
+    approved: CommittedSigner,
     review: VaultSweepReview,
     proposal: Transaction,
     reveals: [VaultReveal; 2],
     gate: CompressedCheckSigSchnorrSignature,
 }
 
-impl ApprovedSigner<'_> {
+impl ApprovedSigner {
     pub fn session_id(&self) -> &FixedHash {
         self.review.session_id()
     }
@@ -328,7 +369,7 @@ impl ApprovedSigner<'_> {
     }
 
     pub fn sign(self, gates: &[CompressedCheckSigSchnorrSignature; 2]) -> Option<VaultPartial> {
-        let round = self.approved.round;
+        let round = &self.approved.round;
         let slot = round
             .quorum
             .iter()

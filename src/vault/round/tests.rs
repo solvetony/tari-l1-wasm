@@ -85,11 +85,11 @@ fn independent_signers_complete_sweep_and_reject_coordinator_redirect() {
         let nonces = MaskNonces::fresh();
         let context = FixedHash::new([attempt as u8 + 1; 32]);
         let round = VaultRound::new(
-            &policy,
+            policy.clone(),
             pair,
             context,
-            &input,
-            &recipient,
+            input.clone(),
+            recipient.clone(),
             amount,
             fee,
             nonces.commitments(),
@@ -136,11 +136,11 @@ fn independent_signers_complete_sweep_and_reject_coordinator_redirect() {
         let partials = [first.sign(&gates).unwrap(), second.sign(&gates).unwrap()];
         if attempt == 0 {
             let other = VaultRound::new(
-                &policy,
+                policy.clone(),
                 pair,
                 FixedHash::new([9; 32]),
-                &input,
-                &recipient,
+                input.clone(),
+                recipient.clone(),
                 4_998_000,
                 2000,
                 copied_mask_nonces.commitments(),

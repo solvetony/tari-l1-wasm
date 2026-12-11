@@ -91,15 +91,15 @@ impl MaskNonces {
 }
 
 pub struct VaultPartial {
-    approval: WalletMessageSchnorrSignature,
-    script: CompressedSignature,
-    metadata: CompressedSignature,
-    paired_offset: PrivateKey,
+    pub approval: WalletMessageSchnorrSignature,
+    pub script: CompressedSignature,
+    pub metadata: CompressedSignature,
+    pub paired_offset: PrivateKey,
 }
 
 impl VaultPartial {
     pub(super) fn sign(
-        signer: CommittedSigner<'_>,
+        signer: CommittedSigner,
         session: &FixedHash,
         challenges: &Challenges,
     ) -> Option<Self> {
@@ -149,7 +149,7 @@ impl Challenges {
     }
 }
 
-impl VaultRound<'_> {
+impl VaultRound {
     pub fn propose(
         &self,
         commitments: &[VaultCommitment; 2],
@@ -158,6 +158,128 @@ impl VaultRound<'_> {
     ) -> Option<Transaction> {
         let offset = self.verify_reveals(commitments, reveals)?;
         self.build_proposal(offset, &shared_secret(reveals)?, input_mask)
+    }
+
+    /// Rotation: sweep the vault input to a new policy-script UTXO.
+    /// Returns the proposal plus the new deposit mask (derived from the signer DH).
+    pub fn propose_rotation(
+        &self,
+        commitments: &[VaultCommitment; 2],
+        reveals: &[VaultReveal; 2],
+        input_mask: &PrivateKey,
+        new_policy: &VaultPolicy,
+    ) -> Option<(Transaction, PrivateKey)> {
+        let offset = self.verify_reveals(commitments, reveals)?;
+        let dh = shared_secret(reveals)?;
+        let output_mask = public_key_to_output_spending_key(&dh).ok()?;
+        let tx = self.build_rotation_proposal(offset, &dh, input_mask, new_policy, &output_mask)?;
+        Some((tx, output_mask))
+    }
+
+    fn build_rotation_proposal(
+        &self,
+        offset: UncompressedPublicKey,
+        dh: &CompressedPublicKey,
+        input_mask: &PrivateKey,
+        new_policy: &VaultPolicy,
+        output_mask: &PrivateKey,
+    ) -> Option<Transaction> {
+        let encryption_key = public_key_to_output_encryption_key(dh).ok()?;
+        let factory = CommitmentFactory::default();
+        if CompressedCommitment::from_commitment(
+            factory.commit_value(input_mask, self.amount.checked_add(self.fee)?),
+        ) != self.input.commitment
+        {
+            return None;
+        }
+        let key_manager = KeyManager::new_random().ok()?;
+        let mask_id = key_manager
+            .create_encrypted_key(output_mask.clone(), None)
+            .ok()?;
+        let commitment =
+            CompressedCommitment::from_commitment(factory.commit_value(output_mask, self.amount));
+        let memo = MemoField::new_empty();
+        let encrypted_data = EncryptedData::encrypt_data(
+            &encryption_key,
+            &commitment,
+            self.amount.into(),
+            output_mask,
+            memo,
+        )
+        .ok()?;
+        let output = TransactionOutput::new_current_version(
+            Default::default(),
+            commitment,
+            Some(
+                key_manager
+                    .construct_range_proof(&mask_id, self.amount, 0)
+                    .ok()?,
+            ),
+            new_policy.script().ok()?,
+            CompressedPublicKey::new_from_pk(offset),
+            Default::default(),
+            Default::default(),
+            encrypted_data,
+            MicroMinotari::zero(),
+        );
+        let mut rng = rand::rng();
+        let kernel_offset = PrivateKey::random(&mut rng);
+        let excess = &(output_mask - input_mask) - &kernel_offset;
+        let excess_pub = CompressedPublicKey::from_secret_key(&excess);
+        let nonce = PrivateKey::random(&mut rng);
+        let challenge = TransactionKernel::build_kernel_signature_challenge(
+            TransactionKernelVersion::get_current_version(),
+            &CompressedPublicKey::from_secret_key(&nonce),
+            &excess_pub,
+            self.fee.into(),
+            0,
+            &Default::default(),
+            &None,
+        );
+        let signature = UncompressedSignature::sign_raw_uniform(&excess, nonce, &challenge).ok()?;
+        let kernel = TransactionKernel::new_current_version(
+            Default::default(),
+            self.fee.into(),
+            0,
+            CompressedCommitment::from_commitment(factory.commit_value(&excess, 0)),
+            CompressedSignature::new_from_schnorr(signature),
+            None,
+        );
+        let mut input = TransactionInput::new_with_output_hash(
+            self.input.hash(),
+            Default::default(),
+            Default::default(),
+        );
+        input.add_output_data(self.input.clone());
+        Some(Transaction::new(
+            vec![input],
+            vec![output],
+            vec![kernel],
+            kernel_offset,
+            PrivateKey::default(),
+        ))
+    }
+
+    /// Rotation review: destination is the new policy, not a personal recipient receipt.
+    pub fn verify_rotation(
+        &self,
+        commitments: &[VaultCommitment; 2],
+        reveals: &[VaultReveal; 2],
+        proposal: &Transaction,
+        input_mask: &PrivateKey,
+        new_policy: &VaultPolicy,
+    ) -> Option<VaultSweepReview> {
+        let offset = self.verify_reveals(commitments, reveals)?;
+        let [output] = proposal.body.outputs().as_slice() else {
+            return None;
+        };
+        if CompressedPublicKey::new_from_pk(offset) != output.sender_offset_public_key {
+            return None;
+        }
+        if !new_policy.matches_output(output) {
+            return None;
+        }
+        self.review(proposal, input_mask)
     }
 
     fn build_proposal(
@@ -301,12 +423,12 @@ impl VaultRound<'_> {
         input_mask: &PrivateKey,
     ) -> Option<VaultSweepReview> {
         review_vault_sweep(
-            self.policy,
+            &self.policy,
             self.quorum,
             &self.attempt,
-            self.input,
+            &self.input,
             input_mask,
-            self.recipient,
+            &self.recipient,
             self.amount,
             self.fee,
             proposal,

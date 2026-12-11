@@ -21,6 +21,7 @@
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 pub mod round;
+pub mod wasm;
 
 use sha2::{Digest, Sha512};
 use tari_common::configuration::Network;
@@ -35,6 +36,7 @@ use tari_utilities::{ByteArray, hex::Hex};
 
 use crate::hashing::blake2b_256_hex;
 
+#[derive(Clone)]
 pub struct VaultPolicy {
     network: Network,
     members: [CompressedPublicKey; 3],
@@ -91,6 +93,10 @@ impl VaultPolicy {
 
     pub fn id(&self) -> &FixedHash {
         &self.id
+    }
+
+    pub fn members(&self) -> &[CompressedPublicKey; 3] {
+        &self.members
     }
 
     pub fn quorum(&self, pair: [usize; 2]) -> Option<CompressedPublicKey> {
