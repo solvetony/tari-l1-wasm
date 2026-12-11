@@ -628,18 +628,8 @@ fn wasm_rejects_extra_output_and_wrong_fee() {
     wrong_fee["body"]["outputs"].as_array_mut().unwrap().pop();
     wrong_fee["body"]["kernels"][0]["fee"] = serde_json::json!(2000);
     let wrong_fee_json = wrong_fee.to_string();
-    let original_session = assembler.review_session_id(&proposal, &input_mask).unwrap();
-    let mutated = assembler
-        .review_session_id(&wrong_fee_json, &input_mask)
-        .ok();
-    match mutated {
-        Some(sid) => assert_ne!(
-            sid, original_session,
-            "mutated fee must not reuse the original session id"
-        ),
-        None => {}
-    }
-    // A synthetic receipt cannot authorize the mutated proposal.
+    assert!(assembler.review_session_id(&wrong_fee_json, &input_mask).is_err());
+    assert!(signers[0].review(&session, &wrong_fee_json).is_err());
     let forged = serde_json::json!({
         "nonceHex": "11".repeat(32),
         "signatureHex": "22".repeat(32)

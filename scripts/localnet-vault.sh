@@ -28,7 +28,7 @@
 set -euo pipefail
 
 workspace=${1:?Pass the prepare-workspace.sh output directory}
-data_dir=${2:-${TMPDIR:-/tmp}/tari-vault-localnet}
+data_dir=${2:-$(mktemp -d "${TMPDIR:-/tmp}/tari-vault-localnet.XXXXXX")}
 revision=c0055e8d9666baf89da380e95a93dc9a852e0b38
 
 echo "workspace: $workspace"
@@ -53,9 +53,11 @@ port=${TARI_VAULT_LOCALNET_PORT:-18142}
 echo "Starting node on 127.0.0.1:${port} ..."
 "$node_bin" --network localnet --base-path "$data_dir/node" --non-interactive \
   -p "base_node.grpc_enabled=true" \
-  -p "base_node.grpc_address=127.0.0.1:${port}" \
+  -p "base_node.mining_enabled=true" \
+  -p "base_node.grpc_server_allow_methods=get_blocks,submit_transaction" \
+  -p "base_node.grpc_address=/ip4/127.0.0.1/tcp/${port}" \
   -p "base_node.p2p.transport.type=tcp" \
-  -p "base_node.p2p.tcp.listener_address=/ip4/127.0.0.1/tcp/18143" \
+  -p "base_node.p2p.transport.tcp.listener_address=/ip4/127.0.0.1/tcp/$((port + 1))" \
   -p "base_node.p2p.allow_test_addresses=true" \
   -p "base_node.storage.orphan_storage_capacity=10" \
   >"$data_dir/node.log" 2>&1 &
@@ -74,25 +76,14 @@ for _ in $(seq 1 60); do
     echo "node is up"
     break
   fi
+  kill -0 "$node_pid" 2>/dev/null || { tail -30 "$data_dir/node.log" >&2; exit 1; }
   sleep 1
 done
+(echo >"/dev/tcp/127.0.0.1/${port}") >/dev/null 2>&1 || { tail -30 "$data_dir/node.log" >&2; exit 1; }
 
-cat <<EOF
+export TARI_VAULT_LOCALNET_PORT="$port"
+export TARI_VAULT_LOCALNET_MINER="$miner_bin"
+export TARI_VAULT_LOCALNET_MINER_DIR="$data_dir/miner"
 
-Export these for the vault LocalNet test:
-
-  export TARI_VAULT_LOCALNET_PORT=${port}
-  export TARI_VAULT_LOCALNET_MINER=${miner_bin}
-  export TARI_VAULT_LOCALNET_MINER_DIR=${data_dir}/miner
-
-Then run:
-
-  cargo test -p tari_l1_wasm --features vault-localnet-test --test vault_localnet -- --ignored --nocapture
-
-The stock-node spend gate stays closed until that test passes for every 2-of-3 pair.
-EOF
-
-# Keep node alive until interrupted when sourced interactively.
-if [[ "${TARI_VAULT_LOCALNET_BLOCK:-1}" == "1" ]]; then
-  wait "$node_pid"
-fi
+cargo test --manifest-path "$workspace/Cargo.toml" -p tari_l1_wasm \
+  --features vault-localnet-test --test vault_localnet -- --ignored --nocapture

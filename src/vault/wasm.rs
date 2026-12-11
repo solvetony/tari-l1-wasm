@@ -542,10 +542,11 @@ pub struct WasmVaultSigner {
 impl WasmVaultSigner {
     fn replay(
         &mut self,
+        operation: &str,
         request: &str,
         produce: impl FnOnce(&mut Self) -> Result<String, String>,
     ) -> Result<String, String> {
-        let hash = request_hash(request.as_bytes());
+        let hash = request_hash(&[operation.as_bytes(), request.as_bytes()].concat());
         if let Some(response) = self.cache.get(&hash) {
             return Ok(response.clone());
         }
@@ -651,7 +652,7 @@ impl WasmVaultSigner {
 
     /// Binds this signer to a verified policy record and member slot.
     #[wasm_bindgen]
-    pub fn bind(&mut self, policy_record: &str, member_index: u32) -> Result<(), String> {
+    pub fn bind(&mut self, policy_record: &str, member_index: u32) -> Result<String, String> {
         let policy = parse_policy_record(policy_record)?;
         if policy.network() != self.network {
             return Err(fail("policy network mismatch"));
@@ -665,17 +666,18 @@ impl WasmVaultSigner {
         if expected != UncompressedPublicKey::from_secret_key(&self.key) {
             return Err(fail("member key does not match policy slot"));
         }
+        let id = policy.id().to_hex();
         self.policy = Some(policy);
         self.member = member_index as usize;
         self.state = SignerState::Idle;
         self.cache.clear();
-        Ok(())
+        Ok(id)
     }
 
     /// Round 1: produce the signing commitment. Idempotent for identical request bytes.
     #[wasm_bindgen(js_name = beginRound)]
     pub fn begin_round(&mut self, session_json: &str) -> Result<String, String> {
-        self.replay(session_json, |this| {
+        self.replay("begin_round", session_json, |this| {
             if !matches!(this.state, SignerState::Idle) {
                 return Err(fail("round already started"));
             }
@@ -698,7 +700,7 @@ impl WasmVaultSigner {
     /// Round 2: open the commitment after both commitments are collected.
     #[wasm_bindgen(js_name = reveal)]
     pub fn reveal(&mut self, commitments_json: &str) -> Result<String, String> {
-        self.replay(commitments_json, |this| {
+        self.replay("reveal", commitments_json, |this| {
             let value: Value = serde_json::from_str(commitments_json)
                 .map_err(|e| js_err("invalid commitments", e))?;
             let items = value
@@ -732,6 +734,8 @@ impl WasmVaultSigner {
         let (_, round) = self.parse_session(session_json)?;
         let proposal: Transaction = serde_json::from_str(proposal_json)
             .map_err(|e| js_err("invalid proposal", e))?;
+        let input_mask = self.input_mask.as_ref().ok_or_else(|| fail("input mask not imported"))?;
+        let review = round.review(&proposal, input_mask).ok_or_else(|| fail("review rejected"))?;
         let [output] = proposal.body.outputs().as_slice() else {
             return Err(fail("proposal must contain one output"));
         };
@@ -749,6 +753,7 @@ impl WasmVaultSigner {
             "amountMicro": round.amount().to_string(),
             "feeMicro": round.fee().to_string(),
             "inputHashHex": round.input().hash().to_hex(),
+            "sessionIdHex": review.session_id().to_hex(),
             "outputHashHex": vault_recipient_output_hash(output.clone()).to_hex(),
             "kernelHashHex": kernel.hash().to_hex(),
             "proposalInputHashHex": input.output_hash().to_hex(),
@@ -775,8 +780,8 @@ impl WasmVaultSigner {
         receipt_json: &str,
         reveals_json: &str,
     ) -> Result<String, String> {
-        let request = format!("{proposal_json}\n{receipt_json}\n{reveals_json}");
-        self.replay(&request, |this| {
+        let request = json!([proposal_json, receipt_json, reveals_json]).to_string();
+        self.replay("approve", &request, |this| {
             let proposal: Transaction = serde_json::from_str(proposal_json)
                 .map_err(|e| js_err("invalid proposal", e))?;
             let receipt: Value =
@@ -816,7 +821,7 @@ impl WasmVaultSigner {
     /// Produces the script/metadata partial. Consumes the signer's one-time nonces.
     #[wasm_bindgen]
     pub fn sign(&mut self, gates_json: &str) -> Result<String, String> {
-        self.replay(gates_json, |this| {
+        self.replay("sign", gates_json, |this| {
             let value: Value =
                 serde_json::from_str(gates_json).map_err(|e| js_err("invalid gates", e))?;
             let items = value
@@ -1036,9 +1041,10 @@ impl WasmVaultAssembler {
         commitments_json: &str,
         height: u64,
     ) -> Result<String, String> {
-        let request = format!(
-            "{proposal_json}\n{receipt_json}\n{gates_json}\n{partials_json}\n{reveals_json}\n{commitments_json}\n{height}"
-        );
+        let request = json!([
+            proposal_json, receipt_json, gates_json, partials_json, reveals_json, commitments_json, height
+        ])
+        .to_string();
         let hash = request_hash(request.as_bytes());
         if let Some(response) = self.cache.get(&hash) {
             return Ok(response.clone());
