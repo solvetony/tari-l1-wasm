@@ -1029,6 +1029,21 @@ impl WasmVaultAssembler {
         .to_string())
     }
 
+    #[wasm_bindgen(js_name = validateFinal)]
+    pub fn validate_final(record: &str, transaction: &str, height: u64) -> Result<(), String> {
+        let policy = parse_policy_record(record)?;
+        let tx: Transaction = serde_json::from_str(transaction).map_err(|e| js_err("transaction", e))?;
+        let [input] = tx.body.inputs().as_slice() else {
+            return Err(fail("expected one vault input"));
+        };
+        if tx.body.outputs().len() != 1 || tx.body.kernels().len() != 1 ||
+            input.script().ok() != policy.script().ok().as_ref()
+        {
+            return Err(fail("invalid vault sweep"));
+        }
+        VaultRound::validate(&policy, &tx, height).ok_or_else(|| fail("invalid final transaction"))
+    }
+
     /// Verifies partials and assembles a validated transaction. Consumes the mask nonces.
     #[wasm_bindgen]
     pub fn finalize(

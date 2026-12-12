@@ -527,14 +527,14 @@ impl VaultRound {
             }
         }
         let result = self.assemble(proposal, input_mask, reveals, partials, nonces, challenges)?;
-        self.validate(&result, height)?;
+        Self::validate(&self.policy, &result, height)?;
         Some(result)
     }
 
-    fn validate(&self, proposal: &Transaction, height: u64) -> Option<()> {
+    pub(crate) fn validate(policy: &VaultPolicy, proposal: &Transaction, height: u64) -> Option<()> {
         let validator = TransactionInternalConsistencyValidator::new(
             false,
-            ConsensusManager::builder(self.policy.network()).build(),
+            ConsensusManager::builder(policy.network()).build(),
             CryptoFactories::default(),
         );
         validator.validate(proposal, None, None, height).ok()

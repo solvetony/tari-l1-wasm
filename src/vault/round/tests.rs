@@ -205,7 +205,7 @@ fn independent_signers_complete_sweep_and_reject_coordinator_redirect() {
                     challenges,
                 )
                 .unwrap();
-            assert!(other.validate(&attack, 10).is_none());
+            assert!(VaultRound::validate(other.policy(), &attack, 10).is_none());
             assert!(
                 attack.body.outputs()[0]
                     .verify_metadata_signature()

@@ -201,7 +201,7 @@ fn run_wasm_sweep(pair: [usize; 2], amount: u64, fee: u64, tag: u8) -> Result<St
         .sign(&gates)
         .map_err(|e| format!("p1: {e}"))?;
     let partials = pack(&[partial_a, partial_b]);
-    assembler
+    let finalized = assembler
         .finalize(
             &proposal,
             &receipt,
@@ -211,7 +211,12 @@ fn run_wasm_sweep(pair: [usize; 2], amount: u64, fee: u64, tag: u8) -> Result<St
             &commitments,
             10,
         )
-        .map_err(|e| format!("finalize: {e}"))
+        .map_err(|e| format!("finalize: {e}"))?;
+    WasmVaultAssembler::validate_final(&record, &finalized, 10)?;
+    let mut altered: Value = serde_json::from_str(&finalized).unwrap();
+    altered["body"]["kernels"][0]["fee"] = json!(fee + 1);
+    assert!(WasmVaultAssembler::validate_final(&record, &altered.to_string(), 10).is_err());
+    Ok(finalized)
 }
 
 #[test]
