@@ -1539,6 +1539,7 @@ pub struct WasmVaultFundingBuilder {
 
 #[wasm_bindgen]
 impl WasmVaultFundingBuilder {
+    /// Creates a funding builder from a spending wallet and a verified policy record.
     #[wasm_bindgen(constructor)]
     pub fn new(wallet: &WasmWallet, policy_record: &str) -> Result<WasmVaultFundingBuilder, JsValue> {
         if wallet.is_view_only() {
@@ -1555,22 +1556,25 @@ impl WasmVaultFundingBuilder {
         })
     }
 
+    /// Adds a spendable wallet output to fund the vault.
     #[wasm_bindgen(js_name = addInput)]
     pub fn add_input(&mut self, input: &WasmWalletOutput) {
         self.inputs.push(input.inner.clone());
     }
 
+    /// Sets the vault deposit value in micro-Minotari.
     #[wasm_bindgen(js_name = withAmount)]
     pub fn with_amount(&mut self, amount_micro: u64) {
         self.amount_micro = amount_micro;
     }
 
+    /// Sets the total transaction fee in micro-Minotari, not a per-gram rate.
     #[wasm_bindgen(js_name = withFee)]
     pub fn with_fee(&mut self, fee_micro: u64) {
         self.fee_micro = fee_micro;
     }
 
-    /// Builds the funding transaction and deposit record. Explicit call — never auto-broadcasts.
+    /// Returns transaction and deposit JSON, including the input mask needed for future vault spends.
     #[wasm_bindgen]
     pub fn build(&self) -> Result<String, JsValue> {
         let policy = crate::vault::wasm::parse_policy_record(&self.policy_record)

@@ -231,6 +231,14 @@ fn wasm_every_quorum_pair_completes_sweep() {
 }
 
 #[test]
+fn request_hash_matches_existing_blake2b_256_digest() {
+    let samples: &[&[u8]] = &[b"", b"begin_round{}", b"sign{}", &[0, 255, 128], &[90; 257]];
+    for bytes in samples {
+        assert_eq!(request_hash(bytes).to_vec().to_hex(), blake2b_256_hex(bytes));
+    }
+}
+
+#[test]
 fn wasm_signer_nonce_replay_is_identical_or_rejected() {
     let (policy, members) = enroll_policy(Network::Esmeralda);
     let record = policy_json_with_proofs(&policy, &members);

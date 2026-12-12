@@ -27,6 +27,7 @@
 
 use std::str::FromStr;
 
+use blake2::{Blake2b, Digest, digest::consts::U32};
 use serde_json::{Value, json};
 use tari_common::configuration::Network;
 use tari_common_types::{
@@ -110,12 +111,7 @@ fn parse_u64(field: &str, value: &Value) -> Result<u64, String> {
 }
 
 fn request_hash(bytes: &[u8]) -> [u8; 32] {
-    let hex = blake2b_256_hex(bytes);
-    let mut out = [0u8; 32];
-    for (slot, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[slot * 2..slot * 2 + 2], 16).expect("valid hex digest");
-    }
-    out
+    Blake2b::<U32>::digest(bytes).into()
 }
 
 pub(crate) fn fingerprint(public: &CompressedPublicKey) -> String {
@@ -526,7 +522,7 @@ enum SignerState {
     Signed,
 }
 
-/// Opaque per-signer round state. Secrets never cross the JS boundary.
+/// Per-signer round state. Nonces stay internal; member secrets can be explicitly exported for backup.
 #[wasm_bindgen]
 pub struct WasmVaultSigner {
     network: Network,
@@ -619,16 +615,19 @@ impl WasmVaultSigner {
         self.key.to_hex()
     }
 
+    /// Member public key encoded as compressed Ristretto hex.
     #[wasm_bindgen(getter, js_name = publicKeyHex)]
     pub fn public_key_hex(&self) -> String {
         self.public.to_hex()
     }
 
+    /// Eight-character key fingerprint for display, not proof of identity.
     #[wasm_bindgen(getter, js_name = fingerprint)]
     pub fn fingerprint(&self) -> String {
         fingerprint(&self.public)
     }
 
+    /// Network this signer is bound to.
     #[wasm_bindgen(getter, js_name = network)]
     pub fn network(&self) -> String {
         self.network.as_key_str().to_string()
@@ -1029,6 +1028,7 @@ impl WasmVaultAssembler {
         .to_string())
     }
 
+    /// Validates a single-input vault transaction against the policy and consensus rules at this height.
     #[wasm_bindgen(js_name = validateFinal)]
     pub fn validate_final(record: &str, transaction: &str, height: u64) -> Result<(), String> {
         let policy = parse_policy_record(record)?;
