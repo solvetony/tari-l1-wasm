@@ -20,13 +20,13 @@
 // WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-//! Minimal protobuf wire-format writer for the subset of `tari.types` messages needed to submit a
-//! transaction to a Minotari base node (`SubmitTransactionRequest.transaction`, see
-//! `applications/minotari_app_grpc/proto/base_node.proto`).
+//! Minimal protobuf wire-format writer for `SubmitTransactionRequest.transaction` as served by the
+//! Minotari base node gRPC API (`applications/minotari_app_grpc/proto/base_node.proto`).
 //!
-//! Field numbers mirror `base_layer/core/src/proto/{transaction,types}.proto`; scalar fields follow
-//! proto3 semantics (defaults omitted) while present message fields are always emitted, matching how
-//! `prost` encodes the same structures in `base_layer/core/src/proto/transaction.rs`.
+//! Field numbers mirror `tari.rpc` (the gRPC schema), NOT `tari.types`. The two schemas disagree on
+//! `TransactionInput`/`TransactionOutput` tags and on whether commitments/offsets are raw bytes or
+//! nested messages; the node's `SubmitTransaction` decodes with `tari.rpc`. Scalars follow proto3
+//! semantics (zero/empty omitted) while present message fields are always emitted.
 
 use borsh::BorshSerialize;
 use tari_common_types::types::{ComAndPubSignature, CompressedCommitment, CompressedSignature, PrivateKey, RangeProof};
@@ -88,16 +88,12 @@ impl Pb {
     }
 }
 
-fn encode_private_key(key: &PrivateKey) -> Vec<u8> {
-    let mut pb = Pb::new();
-    pb.bytes(1, key.as_bytes());
-    pb.buf
+fn encode_raw_key(key: &PrivateKey) -> Vec<u8> {
+    key.as_bytes().to_vec()
 }
 
-fn encode_commitment(commitment: &CompressedCommitment) -> Vec<u8> {
-    let mut pb = Pb::new();
-    pb.bytes(1, commitment.as_bytes());
-    pb.buf
+fn encode_raw_commitment(commitment: &CompressedCommitment) -> Vec<u8> {
+    commitment.as_bytes().to_vec()
 }
 
 fn encode_excess_sig(sig: &CompressedSignature) -> Vec<u8> {
@@ -127,25 +123,27 @@ fn encode_output_features(features: &OutputFeatures) -> Vec<u8> {
     pb.buf
 }
 
+/// `tari.rpc.TransactionOutput`: commitment is raw bytes at tag 2; script at 5; metadata_sig at 7.
 fn encode_output(output: &TransactionOutput) -> Result<Vec<u8>, String> {
     let mut pb = Pb::new();
     pb.message(1, &encode_output_features(&output.features));
-    pb.message(2, &encode_commitment(&output.commitment));
+    pb.bytes(2, &encode_raw_commitment(&output.commitment));
     if let Some(proof) = &output.proof {
         pb.message(3, &encode_commitment_proof(proof));
     }
-    pb.bytes(4, output.script.to_bytes().as_slice());
-    pb.bytes(5, output.sender_offset_public_key.as_bytes());
-    pb.message(6, &encode_metadata_sig(&output.metadata_signature));
+    pb.bytes(4, output.hash().as_bytes());
+    pb.bytes(5, output.script.to_bytes().as_slice());
+    pb.bytes(6, output.sender_offset_public_key.as_bytes());
+    pb.message(7, &encode_metadata_sig(&output.metadata_signature));
     let mut covenant = Vec::new();
     output
         .covenant
         .serialize(&mut covenant)
         .map_err(|e| format!("covenant encoding failed: {e}"))?;
-    pb.bytes(7, &covenant);
-    pb.uint64(8, output.version as u64);
-    pb.bytes(9, output.encrypted_data.as_bytes());
-    pb.uint64(10, output.minimum_value_promise.as_u64());
+    pb.bytes(8, &covenant);
+    pb.uint64(9, output.version as u64);
+    pb.bytes(10, output.encrypted_data.as_bytes());
+    pb.uint64(11, output.minimum_value_promise.as_u64());
     Ok(pb.buf)
 }
 
@@ -155,37 +153,39 @@ fn encode_commitment_proof(proof: &RangeProof) -> Vec<u8> {
     pb.buf
 }
 
+/// `tari.rpc.TransactionInput`: script_signature at tag 7 (tari.types uses 6).
 fn encode_input(input: &TransactionInput) -> Result<Vec<u8>, String> {
     let mut pb = Pb::new();
     if input.is_compact() {
-        pb.bytes(4, input.input_data.to_bytes().as_slice());
-        pb.message(6, &encode_metadata_sig(&input.script_signature));
-        pb.bytes(8, input.output_hash().as_bytes());
+        pb.bytes(5, input.input_data.to_bytes().as_slice());
+        pb.message(7, &encode_metadata_sig(&input.script_signature));
+        pb.bytes(9, input.output_hash().as_bytes());
     } else {
         pb.message(1, &encode_output_features(input.features().map_err(|e| e.to_string())?));
-        pb.message(2, &encode_commitment(input.commitment().map_err(|e| e.to_string())?));
-        pb.bytes(3, input.script().map_err(|e| e.to_string())?.to_bytes().as_slice());
-        pb.bytes(4, input.input_data.to_bytes().as_slice());
-        pb.message(6, &encode_metadata_sig(&input.script_signature));
+        pb.bytes(2, &encode_raw_commitment(input.commitment().map_err(|e| e.to_string())?));
+        pb.bytes(4, input.script().map_err(|e| e.to_string())?.to_bytes().as_slice());
+        pb.bytes(5, input.input_data.to_bytes().as_slice());
+        pb.message(7, &encode_metadata_sig(&input.script_signature));
         pb.bytes(
-            7,
+            8,
             input.sender_offset_public_key().map_err(|e| e.to_string())?.as_bytes(),
         );
+        pb.bytes(9, input.output_hash().as_bytes());
         let mut covenant = Vec::new();
         input
             .covenant()
             .map_err(|e| e.to_string())?
             .serialize(&mut covenant)
             .map_err(|e| format!("covenant encoding failed: {e}"))?;
-        pb.bytes(9, &covenant);
-        pb.uint64(10, input.version as u64);
-        pb.bytes(11, input.encrypted_data().map_err(|e| e.to_string())?.as_bytes());
-        pb.uint64(12, input.minimum_value_promise().map_err(|e| e.to_string())?.as_u64());
+        pb.bytes(10, &covenant);
+        pb.uint64(11, input.version as u64);
+        pb.bytes(12, input.encrypted_data().map_err(|e| e.to_string())?.as_bytes());
+        pb.uint64(13, input.minimum_value_promise().map_err(|e| e.to_string())?.as_u64());
         pb.message(
-            13,
+            14,
             &encode_metadata_sig(input.metadata_signature().map_err(|e| e.to_string())?),
         );
-        pb.bytes(14, input.rangeproof_hash().map_err(|e| e.to_string())?.as_bytes());
+        pb.bytes(15, input.rangeproof_hash().map_err(|e| e.to_string())?.as_bytes());
     }
     Ok(pb.buf)
 }
@@ -195,11 +195,11 @@ fn encode_kernel(kernel: &TransactionKernel) -> Vec<u8> {
     pb.uint64(1, u64::from(kernel.features.bits()));
     pb.uint64(2, kernel.fee.as_u64());
     pb.uint64(3, kernel.lock_height);
-    pb.message(6, &encode_commitment(&kernel.excess));
+    pb.bytes(6, &encode_raw_commitment(&kernel.excess));
     pb.message(7, &encode_excess_sig(&kernel.excess_sig));
-    pb.uint64(8, kernel.version as u64);
+    pb.uint64(9, kernel.version as u64);
     if let Some(burn) = &kernel.burn_commitment {
-        pb.message(9, &encode_commitment(burn));
+        pb.bytes(10, burn.as_bytes());
     }
     pb.buf
 }
@@ -220,9 +220,10 @@ fn encode_transaction(
     }
 
     let mut pb = Pb::new();
-    pb.message(1, &encode_private_key(&transaction.offset));
+    // tari.rpc.Transaction.offset / script_offset are raw bytes, not PrivateKey messages.
+    pb.bytes(1, &encode_raw_key(&transaction.offset));
     pb.message(2, &body_pb.buf);
-    pb.message(3, &encode_private_key(&transaction.script_offset));
+    pb.bytes(3, &encode_raw_key(&transaction.script_offset));
     Ok(pb.buf)
 }
 

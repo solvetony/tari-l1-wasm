@@ -81,6 +81,13 @@ Use `isOutputMine(commitment, encryptedData, senderOffsetPub)` to detect outputs
 or `viewOutput(...)` to recover their value and memo. Free the returned handle.
 Watch-only wallets cannot spend.
 
+## Multisig vaults
+
+Fund a 2-of-3 vault with `WasmVaultFundingBuilder`; use two `WasmVaultSigner`
+instances and `WasmVaultAssembler` for single-input sweeps or policy rotation.
+Amounts and fees are in micro-Minotari. Securely retain member keys and deposit
+masks, and free WASM handles after use.
+
 ## Building from source
 
 Build in a disposable Tari v6.3.0 workspace. The preparation script registers this crate with Cargo and configures browser randomness without modifying any upstream Rust source or your Tari checkout.
